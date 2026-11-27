@@ -10,6 +10,8 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -20,7 +22,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.android.gms.location.*
 import com.trailtracker.app.databinding.ActivityMainBinding
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.XYTileSource
@@ -32,14 +33,14 @@ import org.osmdroid.views.overlay.TilesOverlay
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private lateinit var binding: ActivityMainBinding
-    private lateinit var fusedClient: FusedLocationProviderClient
+    private lateinit var locationManager: LocationManager
     private lateinit var prefs: SharedPreferences
     private var currentLocation: Location? = null
     private var setPointMarker: Marker? = null
     private var trailLine: Polyline? = null
     private var youAreHereMarker: Marker? = null
     private var isFollowing = true
-    private var locationCallback: LocationCallback? = null
+    private var liveLocationListener: LocationListener? = null
     private val waypointMarkers = mutableMapOf<Long, Marker>()
 
     // Live compass heading via rotation vector sensor — low power, event-driven
@@ -79,7 +80,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        fusedClient = LocationServices.getFusedLocationProviderClient(this)
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
 
@@ -233,37 +234,37 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             != PackageManager.PERMISSION_GRANTED
         ) return
 
-        fusedClient.lastLocation.addOnSuccessListener { loc ->
-            loc?.let {
-                currentLocation = it
-                binding.map.controller.setCenter(GeoPoint(it.latitude, it.longitude))
-                updateYouAreHereMarker(it)
-            }
+        val lastKnown = try {
+            locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+        } catch (e: SecurityException) {
+            null
+        }
+        lastKnown?.let {
+            currentLocation = it
+            binding.map.controller.setCenter(GeoPoint(it.latitude, it.longitude))
+            updateYouAreHereMarker(it)
         }
 
         startLiveLocationUpdates()
     }
 
     /**
-     * Continuous location updates so the map can follow the user live,
-     * not just center once on launch. Balanced-power priority keeps this
-     * low-drain; the map only re-centers automatically while isFollowing
-     * is true, so panning the map (after pressing Stop) isn't fought.
+     * Continuous location updates so the map can follow the user live, not
+     * just center once on launch. Uses the native GPS_PROVIDER directly
+     * (not Google's Fused Location Provider), so this keeps working with
+     * no network/cell signal at all — the map only re-centers
+     * automatically while isFollowing is true, so panning the map (after
+     * pressing Stop) isn't fought.
      */
     private fun startLiveLocationUpdates() {
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
             != PackageManager.PERMISSION_GRANTED
         ) return
 
-        if (locationCallback != null) return // already running
+        if (liveLocationListener != null) return // already running
 
-        val request = LocationRequest.Builder(
-            Priority.PRIORITY_BALANCED_POWER_ACCURACY, 5_000L
-        ).setMinUpdateIntervalMillis(3_000L).build()
-
-        val callback = object : LocationCallback() {
-            override fun onLocationResult(result: LocationResult) {
-                val loc = result.lastLocation ?: return
+        val listener = object : LocationListener {
+            override fun onLocationChanged(loc: Location) {
                 currentLocation = loc
                 updateYouAreHereMarker(loc)
                 if (isFollowing) {
@@ -275,9 +276,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 drawExistingTrail()
                 checkAutoStopAtSetPoint(loc)
             }
+            @Deprecated("Deprecated in Java")
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
         }
-        locationCallback = callback
-        fusedClient.requestLocationUpdates(request, callback, mainLooper)
+        liveLocationListener = listener
+
+        try {
+            locationManager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                5_000L,
+                0f,
+                listener,
+                mainLooper
+            )
+        } catch (e: SecurityException) {
+            // Permission revoked between the check above and this call.
+        } catch (e: IllegalArgumentException) {
+            // Device has no GPS_PROVIDER at all.
+            Toast.makeText(this, "No GPS hardware available on this device.", Toast.LENGTH_LONG).show()
+        }
     }
 
     /**
@@ -590,7 +609,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onDestroy() {
         super.onDestroy()
-        locationCallback?.let { fusedClient.removeLocationUpdates(it) }
+        liveLocationListener?.let { locationManager.removeUpdates(it) }
     }
 
     override fun onSensorChanged(event: SensorEvent) {
